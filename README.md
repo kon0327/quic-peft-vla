@@ -53,6 +53,22 @@ nonidentity BF16 rounding can differ from the previous explicit BF16 compound.
 C1/C3 application and the optional `matrices()` inspection API still construct
 explicit matrices; their size remains part of the measured memory budget.
 
+`set_compound_application("explicit-blockdiag-v1")` (or the context manager
+`use_compound_application`) selects an opt-in alternative for speed. Each call
+builds every block's rotation `diag(C1, C2, C3, I)` once in the construction
+dtype, with C2 formed from dense one-hot pair-selector products (no
+repeated-index backward scatter), casts it to the activation dtype and applies
+it with one batched GEMM. Without gradients in eval mode (autoregressive
+decoding) the rotation is cached until the parameter's version changes.
+Parameters, identity initialization, artifacts and merging are unchanged;
+non-identity outputs differ from the default by activation-dtype rounding, so
+record `compound_application()` with trained adapters. With QP2 on all 423
+Linear layers of OpenVLA-7B, training took 6.05 s per step (A100, batch 16)
+instead of 31.7 s with the default. One 11008-output module ran forward and
+backward in 15.4 ms instead of 46.7 ms (RTX 4090, 2,240 rows). The trade-off
+is memory for large C2 blocks: a QP2 vocabulary head peaks at 3.89 GiB
+instead of 1.46 GiB (`tests/test_explicit_application.py`).
+
 `save_adapter(model, directory, host_identity, metadata=None)` writes
 `adapter.json` and `adapter.safetensors`. Host identity must contain an immutable
 SHA256 digest. Callers bind their preprocessing, normalization and data split in

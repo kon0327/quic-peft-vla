@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add the opt-in compound application `explicit-blockdiag-v1`
+  (`set_compound_application`, `use_compound_application`,
+  `CompoundOperator.rotation_blocks`). It applies block-diagonal rotations with
+  one bf16 GEMM and caches them for inference. That cut OpenVLA-7B QP2 training
+  on all Linear layers from 31.7 s to 6.05 s per step. The default
+  `implicit-c2` numerics are unchanged.
 - Apply each compound rotation to all token/spatial rows with blockwise `bmm`,
   avoiding a broadcasted matrix copy for every position. The previous path
   requested 268.73 GiB for an OpenVLA vocabulary head at batch 4 and 294 tokens.

@@ -25,6 +25,43 @@ from torch.nn import functional as F
 _CONSTRUCTION_DTYPES = {"float32": torch.float32, "float64": torch.float64}
 _FORMAT_VERSION = 2
 _LINEAR_FORMAT_VERSION = 1
+IMPLICIT_C2 = "implicit-c2"
+EXPLICIT_BLOCKDIAG = "explicit-blockdiag-v1"
+COMPOUND_APPLICATIONS = (IMPLICIT_C2, EXPLICIT_BLOCKDIAG)
+_compound_application = IMPLICIT_C2
+
+
+def compound_application() -> str:
+    """Name of the process-wide compound application numerics (see set_compound_application)."""
+    return _compound_application
+
+
+def set_compound_application(name: str) -> str:
+    """Select how CompoundOperator applies its rotations; returns the previous name.
+
+    ``implicit-c2`` (default) applies C2 through the antisymmetric pair tensor at
+    every row, in at least construction precision. ``explicit-blockdiag-v1``
+    builds each block's rotation diag(C1, C2, C3, I) once per call in the
+    construction dtype, casts it to the activation dtype and applies it with one
+    batched GEMM; without gradients in eval mode the rotation is cached until the
+    parameter changes. Both are exact at identity initialization and have the
+    same parameters and artifacts; non-identity outputs differ by activation
+    dtype rounding. Record the name with trained adapters to reproduce outputs.
+    """
+    global _compound_application
+    if name not in COMPOUND_APPLICATIONS:
+        raise ValueError(f"compound application must be one of {COMPOUND_APPLICATIONS}")
+    previous, _compound_application = _compound_application, name
+    return previous
+
+
+@contextmanager
+def use_compound_application(name: str):
+    previous = set_compound_application(name)
+    try:
+        yield name
+    finally:
+        set_compound_application(previous)
 
 
 @dataclass(frozen=True)
@@ -214,9 +251,83 @@ class CompoundOperator(nn.Module):
             result = rotated[..., first, second].transpose(0, 1).reshape_as(part)
             return result.to(dtype=part.dtype)
 
+    def _pair_selectors(self, base: Tensor) -> tuple[Tensor, Tensor]:
+        cached = self.__dict__.get("_explicit_selectors")
+        if (cached is not None and cached[0].device == base.device and cached[0].dtype == base.dtype
+                and not cached[0].is_inference()):
+            return cached
+        # A first call inside torch.inference_mode() must not cache inference
+        # tensors: a later training step could not save them for backward.
+        with torch.inference_mode(False):
+            pairs = self.indices_2.to(base.device)
+            n = self.config.base_size
+            cached = (F.one_hot(pairs[:, 0], n).to(base.dtype), F.one_hot(pairs[:, 1], n).to(base.dtype))
+        self.__dict__["_explicit_selectors"] = cached
+        return cached
+
+    def rotation_blocks(self) -> Tensor:
+        """[block_count, block, block] rotations diag(C_k..., I) in the construction dtype.
+
+        C2(R) = (P R P.T) * (Q R Q.T) - (P R Q.T) * (Q R P.T), with one-hot
+        selectors P, Q of the pair indices: dense products, no repeated-index
+        scatter in the backward pass. C3 uses compound_matrix.
+        """
+        count, size = self.config.block_count, self.block_size
+        with torch.autocast(device_type=self.parameter.device.type, enabled=False):
+            base = self.base(_CONSTRUCTION_DTYPES[self.config.construction_dtype])
+            if self.config.share_across_blocks:
+                base = base.expand(count, -1, -1)
+            pieces = []
+            for order in self.config.orders:
+                if order == 1:
+                    pieces.append(base)
+                elif order == 2:
+                    first, second = self._pair_selectors(base)
+                    left_first, left_second = first @ base, second @ base
+                    pieces.append((left_first @ first.T) * (left_second @ second.T)
+                                  - (left_first @ second.T) * (left_second @ first.T))
+                else:
+                    pieces.append(compound_matrix(base, order, getattr(self, f"indices_{order}", None)))
+            if len(pieces) == 1 and not self.padding_per_block:
+                return pieces[0]
+            rotation = base.new_zeros(count, size, size)
+            start = 0
+            for piece in pieces:
+                end = start + piece.shape[-1]
+                rotation[:, start:end, start:end] = piece
+                start = end
+            if self.padding_per_block:
+                diagonal = torch.arange(start, size, device=base.device)
+                rotation[:, diagonal, diagonal] = 1.0
+            return rotation
+
+    def _explicit_rotation(self, values: Tensor) -> Tensor:
+        if torch.is_grad_enabled() or self.training:
+            self.__dict__.pop("_explicit_cache", None)
+            return self.rotation_blocks().to(dtype=values.dtype)
+        # Autoregressive decoding applies every adapter once per generated
+        # token. The version counter changes with optimizer steps and copy_
+        # loads, so the cached rotation is exactly the one a rebuild gives.
+        parameter = self.parameter
+        key = (parameter._version, parameter.data_ptr(), values.dtype, values.device)
+        cached = self.__dict__.get("_explicit_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        rotation = self.rotation_blocks().to(dtype=values.dtype)
+        self.__dict__["_explicit_cache"] = (key, rotation)
+        return rotation
+
     def forward(self, values: Tensor) -> Tensor:
         if values.shape[-1] != self.out_features:
             raise ValueError(f"expected {self.out_features} output coordinates")
+        if (_compound_application == EXPLICIT_BLOCKDIAG
+                and (self.config.orders != (1,) or self.padding_per_block)):
+            # C1-only blocks without padding already take the explicit path below.
+            count, size = self.config.block_count, self.block_size
+            rotation = self._explicit_rotation(values)
+            rows = values.reshape(-1, count, size).transpose(0, 1)
+            rotated = torch.bmm(rows, rotation.transpose(-1, -2))
+            return rotated.transpose(0, 1).reshape_as(values)
         blocks = values.reshape(*values.shape[:-1], self.config.block_count, self.block_size)
         pieces = []
         start = 0
