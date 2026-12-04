@@ -61,8 +61,12 @@ repeated-index backward scatter), casts it to the activation dtype and applies
 it with one batched GEMM. Without gradients in eval mode (autoregressive
 decoding) the rotation is cached until the parameter's version changes.
 Parameters, identity initialization, artifacts and merging are unchanged;
-non-identity outputs differ from the default by activation-dtype rounding, so
-record `compound_application()` with trained adapters. With QP2 on all 423
+non-identity outputs differ from the default by activation-dtype rounding.
+`save_adapter` therefore records the process-wide `compound_application()` in
+`adapter.json`, and `load_adapter` refuses an artifact saved under a different
+one; select it first with `set_compound_application(saved_compound_application(directory))`.
+Artifacts written before the field existed carry no record (`None`) and are not
+checked. With QP2 on all 423
 Linear layers of OpenVLA-7B, training took 6.05 s per step (A100, batch 16)
 instead of 31.7 s with the default. One 11008-output module ran forward and
 backward in 15.4 ms instead of 46.7 ms (RTX 4090, 2,240 rows). The trade-off

@@ -1,13 +1,20 @@
 """The explicit block-diagonal application matches the implicit default."""
+import copy
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 from torch import nn
 
 from quic_petf_vla import (
     COMPOUND_APPLICATIONS, EXPLICIT_BLOCKDIAG, IMPLICIT_C2, AdapterConfig, CompoundOperator, QuICConv2d,
-    QuICLinear, compound_application, set_compound_application, use_compound_application,
+    QuICLinear, compound_application, inject, load_adapter, save_adapter, saved_compound_application,
+    set_compound_application, use_compound_application,
 )
+
+HOST = {"checkpoint_id": "unit-test-host", "revision": "a" * 40, "checkpoint_sha256": "b" * 64}
 
 CONFIGS = [
     dict(orders=(1,), block_count=2, base_size=4),           # C1 + padding
@@ -147,3 +154,69 @@ class ExplicitApplicationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ArtifactRecordTests(unittest.TestCase):
+    """Adapters record the application they were saved under and refuse another one."""
+
+    def setUp(self):
+        torch.manual_seed(5)
+        self.original = nn.Sequential(nn.Linear(4, 20))   # block 10 = C1 (4) + C2 (6)
+        self.model = copy.deepcopy(self.original)
+        inject(self.model, {"0": AdapterConfig(orders=(1, 2), block_count=2, base_size=4)})
+        with torch.no_grad():
+            self.model[0].adapter.parameter.normal_(std=0.2)
+        self.values = torch.randn(3, 4, dtype=torch.bfloat16)
+
+    def tearDown(self):
+        set_compound_application(IMPLICIT_C2)
+
+    def test_default_is_recorded_and_roundtrips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = save_adapter(self.model, tmp, HOST)
+            self.assertEqual(report["compound_application"], IMPLICIT_C2)
+            self.assertEqual(saved_compound_application(tmp), IMPLICIT_C2)
+            restored = copy.deepcopy(self.original)
+            load_adapter(restored, tmp, HOST)
+            with use_compound_application(EXPLICIT_BLOCKDIAG):
+                with self.assertRaisesRegex(ValueError, "implicit-c2"):
+                    load_adapter(copy.deepcopy(self.original), tmp, HOST)
+
+    def test_explicit_artifact_needs_explicit_process(self):
+        model = self.model.to(torch.bfloat16)
+        with tempfile.TemporaryDirectory() as tmp:
+            with use_compound_application(EXPLICIT_BLOCKDIAG):
+                expected = model(self.values)
+                save_adapter(model, tmp, HOST)
+            self.assertEqual(saved_compound_application(tmp), EXPLICIT_BLOCKDIAG)
+            fresh = copy.deepcopy(self.original).to(torch.bfloat16)
+            with self.assertRaisesRegex(ValueError, "set_compound_application"):
+                load_adapter(fresh, tmp, HOST)
+            self.assertIs(type(fresh[0]), nn.Linear)   # refused before injection
+            with use_compound_application(EXPLICIT_BLOCKDIAG):
+                load_adapter(fresh, tmp, HOST)
+                torch.testing.assert_close(fresh(self.values), expected, atol=0, rtol=0)
+
+    def test_legacy_artifact_without_record_loads_under_either(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            save_adapter(self.model, tmp, HOST)
+            path = Path(tmp) / "adapter.json"
+            payload = json.loads(path.read_text())
+            del payload["compound_application"]
+            path.write_text(json.dumps(payload))
+            self.assertIsNone(saved_compound_application(tmp))
+            load_adapter(copy.deepcopy(self.original), tmp, HOST)
+            with use_compound_application(EXPLICIT_BLOCKDIAG):
+                load_adapter(copy.deepcopy(self.original), tmp, HOST)
+
+    def test_unknown_record_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            save_adapter(self.model, tmp, HOST)
+            path = Path(tmp) / "adapter.json"
+            payload = json.loads(path.read_text())
+            payload["compound_application"] = "blockdiag"
+            path.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, "unknown compound application"):
+                saved_compound_application(tmp)
+            with self.assertRaisesRegex(ValueError, "unknown compound application"):
+                load_adapter(copy.deepcopy(self.original), tmp, HOST)

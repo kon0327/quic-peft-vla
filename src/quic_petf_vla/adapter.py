@@ -624,7 +624,11 @@ def _tensor_key(name: str) -> str:
 
 def save_adapter(model: nn.Module, directory: str | Path, host_identity: Mapping[str, Any],
                  metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Write only minimal learned skew entries plus a strict host/target manifest."""
+    """Write only minimal learned skew entries plus a strict host/target manifest.
+
+    The process-wide ``compound_application()`` is recorded as
+    ``compound_application``; ``load_adapter`` refuses a different one.
+    """
     from safetensors.torch import save_file
 
     identity = _validate_host_identity(host_identity)
@@ -649,14 +653,31 @@ def save_adapter(model: nn.Module, directory: str | Path, host_identity: Mapping
         raise FileExistsError("adapter artifact already exists; use a new directory to preserve provenance")
     tensor_path = target / "adapter.safetensors"
     save_file(tensors, str(tensor_path), metadata={"quic_binding_sha256": binding_sha})
+    # The application numerics are not part of the binding: they change no parameter or shape,
+    # and artifacts written before they were recorded keep their binding digest.
     payload = {**binding, "tensor_sha256": hashlib.sha256(tensor_path.read_bytes()).hexdigest(),
-               "metadata": dict(metadata or {}), "torch_version": torch.__version__}
+               "metadata": dict(metadata or {}), "torch_version": torch.__version__,
+               "compound_application": _compound_application}
     (target / "adapter.json").write_bytes(_canonical(payload) + b"\n")
     return payload
 
 
+def saved_compound_application(directory: str | Path) -> str | None:
+    """Compound application recorded in an adapter artifact, or None for artifacts that predate it."""
+    payload = json.loads((Path(directory) / "adapter.json").read_text(encoding="utf-8"))
+    name = payload.get("compound_application")
+    if name is not None and name not in COMPOUND_APPLICATIONS:
+        raise ValueError(f"unknown compound application {name!r} in adapter artifact")
+    return name
+
+
 def load_adapter(model: nn.Module, directory: str | Path, host_identity: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Verify identity, manifest, tensor digest and shapes before injecting."""
+    """Verify identity, manifest, tensor digest and shapes before injecting.
+
+    An artifact that records ``compound_application`` loads only under the same
+    process-wide application. Older artifacts without the field are not checked;
+    ``saved_compound_application`` returns ``None`` for them.
+    """
     from safetensors import safe_open
     from safetensors.torch import load_file
 
@@ -665,6 +686,12 @@ def load_adapter(model: nn.Module, directory: str | Path, host_identity: Mapping
     payload = json.loads((directory / "adapter.json").read_text(encoding="utf-8"))
     if payload.get("format_version") not in (_LINEAR_FORMAT_VERSION, _FORMAT_VERSION):
         raise ValueError("unsupported QuIC artifact version")
+    saved_application = payload.get("compound_application")
+    if saved_application is not None and saved_application not in COMPOUND_APPLICATIONS:
+        raise ValueError(f"unknown compound application {saved_application!r} in adapter artifact")
+    if saved_application is not None and saved_application != _compound_application:
+        raise ValueError(f"adapter was saved with compound application {saved_application!r}, but the process "
+                         f"uses {_compound_application!r}; call set_compound_application first")
     if payload.get("host_identity") != identity:
         raise ValueError("adapter host identity does not match the requested host")
     tensor_path = directory / "adapter.safetensors"
