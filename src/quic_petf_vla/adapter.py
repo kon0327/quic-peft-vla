@@ -13,6 +13,7 @@ import json
 import math
 import re
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -29,11 +30,12 @@ IMPLICIT_C2 = "implicit-c2"
 EXPLICIT_BLOCKDIAG = "explicit-blockdiag-v1"
 COMPOUND_APPLICATIONS = (IMPLICIT_C2, EXPLICIT_BLOCKDIAG)
 _compound_application = IMPLICIT_C2
+_compound_application_override = ContextVar("quic_compound_application", default=None)
 
 
 def compound_application() -> str:
-    """Name of the process-wide compound application numerics (see set_compound_application)."""
-    return _compound_application
+    """Return the scoped compound application or the process default."""
+    return _compound_application_override.get() or _compound_application
 
 
 def set_compound_application(name: str) -> str:
@@ -57,11 +59,14 @@ def set_compound_application(name: str) -> str:
 
 @contextmanager
 def use_compound_application(name: str):
-    previous = set_compound_application(name)
+    """Select an application for one execution context, including nested calls."""
+    if name not in COMPOUND_APPLICATIONS:
+        raise ValueError(f"compound application must be one of {COMPOUND_APPLICATIONS}")
+    token = _compound_application_override.set(name)
     try:
         yield name
     finally:
-        set_compound_application(previous)
+        _compound_application_override.reset(token)
 
 
 @dataclass(frozen=True)
@@ -320,7 +325,7 @@ class CompoundOperator(nn.Module):
     def forward(self, values: Tensor) -> Tensor:
         if values.shape[-1] != self.out_features:
             raise ValueError(f"expected {self.out_features} output coordinates")
-        if (_compound_application == EXPLICIT_BLOCKDIAG
+        if (compound_application() == EXPLICIT_BLOCKDIAG
                 and (self.config.orders != (1,) or self.padding_per_block)):
             # C1-only blocks without padding already take the explicit path below.
             count, size = self.config.block_count, self.block_size
@@ -626,7 +631,7 @@ def save_adapter(model: nn.Module, directory: str | Path, host_identity: Mapping
                  metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Write only minimal learned skew entries plus a strict host/target manifest.
 
-    The process-wide ``compound_application()`` is recorded as
+    The active ``compound_application()`` is recorded as
     ``compound_application``; ``load_adapter`` refuses a different one.
     """
     from safetensors.torch import save_file
@@ -657,7 +662,7 @@ def save_adapter(model: nn.Module, directory: str | Path, host_identity: Mapping
     # and artifacts written before they were recorded keep their binding digest.
     payload = {**binding, "tensor_sha256": hashlib.sha256(tensor_path.read_bytes()).hexdigest(),
                "metadata": dict(metadata or {}), "torch_version": torch.__version__,
-               "compound_application": _compound_application}
+               "compound_application": compound_application()}
     (target / "adapter.json").write_bytes(_canonical(payload) + b"\n")
     return payload
 
@@ -675,7 +680,7 @@ def load_adapter(model: nn.Module, directory: str | Path, host_identity: Mapping
     """Verify identity, manifest, tensor digest and shapes before injecting.
 
     An artifact that records ``compound_application`` loads only under the same
-    process-wide application. Older artifacts without the field are not checked;
+    active application. Older artifacts without the field are not checked;
     ``saved_compound_application`` returns ``None`` for them.
     """
     from safetensors import safe_open
@@ -689,9 +694,10 @@ def load_adapter(model: nn.Module, directory: str | Path, host_identity: Mapping
     saved_application = payload.get("compound_application")
     if saved_application is not None and saved_application not in COMPOUND_APPLICATIONS:
         raise ValueError(f"unknown compound application {saved_application!r} in adapter artifact")
-    if saved_application is not None and saved_application != _compound_application:
-        raise ValueError(f"adapter was saved with compound application {saved_application!r}, but the process "
-                         f"uses {_compound_application!r}; call set_compound_application first")
+    active_application = compound_application()
+    if saved_application is not None and saved_application != active_application:
+        raise ValueError(f"adapter was saved with compound application {saved_application!r}, but the active "
+                         f"application is {active_application!r}; use use_compound_application or set_compound_application first")
     if payload.get("host_identity") != identity:
         raise ValueError("adapter host identity does not match the requested host")
     tensor_path = directory / "adapter.safetensors"

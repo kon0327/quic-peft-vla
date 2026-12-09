@@ -3,6 +3,7 @@ import copy
 import json
 import tempfile
 import unittest
+from contextvars import copy_context
 from pathlib import Path
 
 import torch
@@ -46,6 +47,15 @@ class ExplicitApplicationTests(unittest.TestCase):
         self.assertEqual(compound_application(), IMPLICIT_C2)
         with self.assertRaises(ValueError):
             set_compound_application("blockdiag")
+
+    def test_scoped_application_does_not_change_other_contexts(self):
+        other = copy_context()
+        with use_compound_application(EXPLICIT_BLOCKDIAG):
+            self.assertEqual(other.run(compound_application), IMPLICIT_C2)
+            with use_compound_application(IMPLICIT_C2):
+                self.assertEqual(compound_application(), IMPLICIT_C2)
+            self.assertEqual(compound_application(), EXPLICIT_BLOCKDIAG)
+        self.assertEqual(compound_application(), IMPLICIT_C2)
 
     def test_float64_outputs_and_gradients_match_implicit(self):
         torch.manual_seed(7)

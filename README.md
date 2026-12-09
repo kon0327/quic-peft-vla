@@ -62,7 +62,7 @@ it with one batched GEMM. Without gradients in eval mode (autoregressive
 decoding) the rotation is cached until the parameter's version changes.
 Parameters, identity initialization, artifacts and merging are unchanged;
 non-identity outputs differ from the default by activation-dtype rounding.
-`save_adapter` therefore records the process-wide `compound_application()` in
+`save_adapter` therefore records the active `compound_application()` in
 `adapter.json`, and `load_adapter` refuses an artifact saved under a different
 one; select it first with `set_compound_application(saved_compound_application(directory))`.
 Artifacts written before the field existed carry no record (`None`) and are not
